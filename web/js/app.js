@@ -67,6 +67,27 @@ const state = {
   uploadsInProgress: 0,
   booted: false,
   busyHidden: false,
+  search: {
+    active: false, // true while the 3D scene shows results of a whole-storage search
+    scope: false, // "Везде" toggle in the top bar
+    pattern: "",
+    taskId: null,
+    status: "idle", // idle | starting | running | done | cancelled | error
+    received: 0,
+    results: [],
+    scanned: 0,
+    dirsScanned: 0,
+    elapsed: 0,
+    matchKind: "substring", // substring | mask
+    truncated: false,
+    cancelRequested: false,
+    error: null,
+    runId: 0,
+    pollTimer: null,
+    statusHideTimer: null,
+    panelDismissed: false,
+    pollErrors: 0,
+  },
 };
 
 let scene = null;
@@ -158,8 +179,10 @@ function initIcons() {
   $("search-ico").innerHTML = icon("search", 15);
   $("search-clear").innerHTML = icon("x", 12);
   $("sort-chevron").innerHTML = icon("chevron-down", 13);
+  $("scope-ico").innerHTML = icon("globe", 15);
   $("drop-icon").innerHTML = icon("upload", 40);
   updateHiddenButton();
+  updateScopeUi();
 }
 
 function updateHiddenButton() {
@@ -174,6 +197,7 @@ function updateHiddenButton() {
 function updateModeUi() {
   document.body.classList.toggle("mode-folder", state.mode === "folder");
   document.body.classList.toggle("mode-galaxy", state.mode !== "folder");
+  document.body.classList.toggle("search-active", Boolean(state.search.active));
 }
 
 function findStorage(id) {
@@ -196,6 +220,375 @@ function setRefreshSpinning(on) {
 }
 
 // ---------------------------------------------------------------------------
+// Recursive search ("Везде")
+// ---------------------------------------------------------------------------
+
+function isSearchTerminal(status) {
+  return status !== "starting" && status !== "running";
+}
+
+function updateScopeUi() {
+  const btn = $("btn-search-scope");
+  const input = $("search-input");
+  if (!btn || !input) return;
+  const s = state.search;
+  btn.classList.toggle("is-active", s.scope);
+  btn.setAttribute("aria-pressed", String(s.scope));
+  const name = state.storage?.name || "хранилище";
+  btn.title = s.scope
+    ? `Поиск по всему хранилищу «${name}» включён. Нажмите, чтобы искать только в текущей папке.`
+    : `Сейчас поиск идёт по текущей папке. Нажмите, чтобы искать по всему хранилищу «${name}».`;
+  btn.setAttribute("aria-label", btn.title);
+  input.placeholder = s.scope ? "Везде: *.torrent, [NNMClub.to]…" : "Найти звезду…";
+}
+
+function clearSearchTimers() {
+  clearTimeout(state.search.pollTimer);
+  state.search.pollTimer = null;
+  clearTimeout(state.search.statusHideTimer);
+  state.search.statusHideTimer = null;
+}
+
+function hideSearchStatus() {
+  const statusEl = $("search-status");
+  if (statusEl) statusEl.hidden = true;
+  state.search.panelDismissed = true;
+  clearTimeout(state.search.statusHideTimer);
+  state.search.statusHideTimer = null;
+}
+
+function resetSearchRun() {
+  const s = state.search;
+  clearSearchTimers();
+  s.active = false;
+  s.pattern = "";
+  s.taskId = null;
+  s.status = "idle";
+  s.received = 0;
+  s.results = [];
+  s.scanned = 0;
+  s.dirsScanned = 0;
+  s.elapsed = 0;
+  s.matchKind = "substring";
+  s.truncated = false;
+  s.cancelRequested = false;
+  s.error = null;
+  s.panelDismissed = false;
+  s.pollErrors = 0;
+  const statusEl = $("search-status");
+  if (statusEl) {
+    statusEl.hidden = true;
+    statusEl.className = "search-status";
+  }
+}
+
+function updateSearchStatusRunning() {
+  const s = state.search;
+  if (!s.active || isSearchTerminal(s.status) || s.panelDismissed) return;
+  const statusEl = $("search-status");
+  statusEl.hidden = false;
+  statusEl.className = "search-status";
+  $("ss-spinner").hidden = false;
+  $("ss-ico").hidden = true;
+  $("ss-title").textContent =
+    s.status === "starting"
+      ? `Запускаю поиск «${s.pattern}»…`
+      : `Ищу «${s.pattern}» на «${state.storage?.name || "хранилище"}»…`;
+  const parts = [`Проверено: ${formatCount(s.scanned, ["объект", "объекта", "объектов"])}`];
+  if (s.dirsScanned) parts.push(formatCount(s.dirsScanned, ["папка", "папки", "папок"]));
+  parts.push(`найдено: ${s.results.length}${s.truncated ? " (лимит)" : ""}`);
+  $("ss-detail").textContent = parts.join(" · ");
+  const action = $("ss-action");
+  action.textContent = s.cancelRequested ? "Останавливаю…" : "Остановить";
+  action.disabled = Boolean(s.cancelRequested);
+}
+
+function updateSearchStatusTerminal() {
+  const s = state.search;
+  if (!s.active) return;
+  const statusEl = $("search-status");
+  let title;
+  let cls = "search-status is-done";
+  let iconName = "check";
+  if (s.status === "error") {
+    cls = "search-status is-error";
+    iconName = "alert";
+    title = `Поиск не удался: ${s.error || "неизвестная ошибка"}`;
+  } else if (s.status === "cancelled") {
+    cls = "search-status is-cancel";
+    iconName = "x";
+    title = `Поиск остановлен · найдено: ${s.results.length}`;
+  } else if (s.results.length) {
+    title = `Поиск завершён · найдено: ${s.results.length}${s.truncated ? " (достигнут лимит 500)" : ""}`;
+  } else {
+    title = "Поиск завершён · ничего не найдено";
+  }
+  const elapsedText = (Math.round(s.elapsed * 10) / 10).toLocaleString("ru-RU");
+  statusEl.hidden = false;
+  statusEl.className = cls;
+  $("ss-spinner").hidden = true;
+  const doneIco = $("ss-ico");
+  doneIco.hidden = false;
+  doneIco.innerHTML = icon(iconName, 14);
+  $("ss-title").textContent = title;
+  $("ss-detail").textContent = `Проверено: ${formatCount(s.scanned, ["объект", "объекта", "объектов"])} · ${elapsedText} с`;
+  const action = $("ss-action");
+  action.disabled = false;
+  action.textContent = "Скрыть";
+  if (!s.panelDismissed) {
+    clearTimeout(s.statusHideTimer);
+    s.statusHideTimer = setTimeout(() => {
+      if (state.search.active && isSearchTerminal(state.search.status) && state.search.runId === s.runId) hideSearchStatus();
+    }, 3200);
+  }
+}
+
+function abandonSearch() {
+  const s = state.search;
+  if (!s.active && !s.taskId) return;
+  s.runId += 1;
+  const id = s.taskId;
+  const wasRunning = !isSearchTerminal(s.status);
+  clearSearchTimers();
+  if (id && wasRunning) api.cancelSearch(id).catch(() => {});
+  resetSearchRun();
+}
+
+function exitSearch({ keepQuery = false } = {}) {
+  if (!state.search.active && !state.search.taskId) return;
+  abandonSearch();
+  const input = $("search-input");
+  if (keepQuery) {
+    state.query = input.value;
+  } else {
+    state.query = "";
+    input.value = "";
+  }
+  updateSearchUi();
+  state.selectedPath = null;
+  updateModeUi();
+  if (state.mode === "folder" && state.listing) {
+    applyFilter({ animate: false, selectPath: null, openPanel: false });
+  }
+  updateScopeUi();
+}
+
+function removeSearchResult(path) {
+  const s = state.search;
+  s.results = s.results.filter((e) => e.path !== path);
+  if (state.selectedPath === path) closeDetails({ refit: true, silent: true });
+  if (isSearchTerminal(s.status)) renderSearchResults({ animate: false });
+  else {
+    renderCrumbs();
+    renderHud();
+  }
+}
+
+function renderSearchResults({ animate = false } = {}) {
+  const s = state.search;
+  if (!s.active || !state.storage) return;
+  const sorted = s.results.slice();
+  sortEntries(sorted);
+  state.filteredCount = sorted.length;
+  const { shown, hiddenCount } = pickForScene(sorted, MAX_STARS);
+  state.shownEntries = shown;
+  state.overflowCount = hiddenCount;
+  state.selectedPath = null;
+  scene.setFolder(shown, { storageId: state.storage.id, animate: animate && shown.length > 0 });
+  renderCrumbs();
+  renderHud();
+  updateEmptyState();
+  updateTitle();
+}
+
+function applySearchTask(task, batch) {
+  const s = state.search;
+  s.status = task.status || s.status;
+  s.scanned = task.scanned || 0;
+  s.dirsScanned = task.dirsScanned || 0;
+  s.elapsed = task.elapsed || 0;
+  s.truncated = Boolean(task.truncated);
+  s.cancelRequested = Boolean(task.cancelRequested) || s.cancelRequested;
+  s.matchKind = task.matchKind || s.matchKind;
+  s.error = task.error || null;
+  if (batch && batch.length) {
+    s.results.push(...batch);
+    s.received += batch.length;
+  }
+}
+
+function scheduleSearchPoll(runId, delay = 300) {
+  const s = state.search;
+  clearTimeout(s.pollTimer);
+  s.pollTimer = setTimeout(() => pollSearch(runId), delay);
+}
+
+async function pollSearch(runId) {
+  const s = state.search;
+  if (runId !== s.runId || !s.active || !s.taskId) return;
+  try {
+    const res = await api.searchStatus(s.taskId, s.received);
+    if (runId !== s.runId || !s.active) return;
+    s.pollErrors = 0;
+    applySearchTask(res.task, res.results || []);
+    if (isSearchTerminal(s.status)) {
+      finalizeSearch(runId);
+      return;
+    }
+    updateSearchStatusRunning();
+    renderCrumbs();
+    renderHud();
+    scheduleSearchPoll(runId, 300);
+  } catch (err) {
+    if (runId !== s.runId) return;
+    s.pollErrors += 1;
+    if (s.pollErrors > 4) {
+      s.status = "error";
+      s.error = err?.message || "Потеряна связь с сервером поиска.";
+      finalizeSearch(runId);
+      return;
+    }
+    scheduleSearchPoll(runId, 700);
+  }
+}
+
+function finalizeSearch(runId) {
+  const s = state.search;
+  if (runId !== s.runId || !s.active) return;
+  clearTimeout(s.pollTimer);
+  s.pollTimer = null;
+  if (s.status === "error" && s.error) toast(s.error, "error");
+  renderSearchResults({ animate: s.status !== "error" && s.results.length > 0 });
+  updateSearchStatusTerminal();
+}
+
+async function startGlobalSearch(pattern) {
+  if (state.mode !== "folder" || !state.storage) return;
+  const pat = (pattern || "").trim();
+  if (!pat) return;
+  const s = state.search;
+  const storage = state.storage;
+  const prevId = s.taskId;
+  if (prevId && !isSearchTerminal(s.status)) api.cancelSearch(prevId).catch(() => {});
+  clearSearchTimers();
+  s.runId += 1;
+  const runId = s.runId;
+  Object.assign(s, {
+    active: true,
+    pattern: pat,
+    taskId: null,
+    status: "starting",
+    received: 0,
+    results: [],
+    scanned: 0,
+    dirsScanned: 0,
+    elapsed: 0,
+    matchKind: "substring",
+    truncated: false,
+    cancelRequested: false,
+    error: null,
+    panelDismissed: false,
+    pollErrors: 0,
+  });
+  state.selectedPath = null;
+  closeDetails({ refit: false, silent: true });
+  state.query = pat;
+  $("search-input").value = pat;
+  updateSearchUi();
+  state.shownEntries = [];
+  state.overflowCount = 0;
+  state.filteredCount = 0;
+  updateModeUi();
+  updateScopeUi();
+  scene.setFolder([], { storageId: storage.id, animate: false });
+  updateSearchStatusRunning();
+  renderCrumbs();
+  renderHud();
+  updateEmptyState();
+  updateTitle();
+  try {
+    const res = await api.startSearch(storage.id, pat, { hidden: state.showHidden });
+    if (runId !== s.runId || !s.active) {
+      if (res.task?.id) api.cancelSearch(res.task.id).catch(() => {});
+      return;
+    }
+    s.taskId = res.task.id;
+    applySearchTask(res.task, res.results || []);
+    if (s.cancelRequested) api.cancelSearch(s.taskId).catch(() => {});
+    if (isSearchTerminal(s.status)) {
+      finalizeSearch(runId);
+      return;
+    }
+    updateSearchStatusRunning();
+    scheduleSearchPoll(runId, 220);
+  } catch (err) {
+    if (runId !== s.runId || !s.active) return;
+    s.status = "error";
+    s.error = err?.message || "Не удалось запустить поиск.";
+    finalizeSearch(runId);
+  }
+}
+
+function handleSearchAction() {
+  const s = state.search;
+  if (!s.active) return;
+  if (!isSearchTerminal(s.status)) {
+    s.cancelRequested = true;
+    if (s.taskId) api.cancelSearch(s.taskId).catch(() => {});
+    updateSearchStatusRunning();
+    renderHud();
+    renderCrumbs();
+  } else {
+    hideSearchStatus();
+  }
+}
+
+function handleSearchSubmit() {
+  if (state.mode !== "folder") return;
+  const input = $("search-input");
+  const val = input.value.trim();
+  if (!val) {
+    if (state.search.active) exitSearch({ keepQuery: false });
+    else input.focus();
+    return;
+  }
+  clearTimeout(searchTimer);
+  if (state.search.scope) {
+    startGlobalSearch(val);
+  } else {
+    state.query = input.value;
+    const panelOpen = document.body.classList.contains("panel-open");
+    applyFilter({ animate: false, selectPath: state.selectedPath, openPanel: panelOpen && Boolean(state.selectedPath) });
+  }
+}
+
+function handleSearchClear() {
+  if (state.search.active) {
+    exitSearch({ keepQuery: false });
+    $("search-input").focus();
+    return;
+  }
+  resetSearchAndFilter();
+}
+
+function toggleSearchScope() {
+  if (state.mode !== "folder") return;
+  const s = state.search;
+  s.scope = !s.scope;
+  updateScopeUi();
+  const input = $("search-input");
+  const val = input.value.trim();
+  if (s.scope) {
+    if (val) startGlobalSearch(val);
+    else input.focus();
+  } else {
+    if (s.active) exitSearch({ keepQuery: true });
+    else if (val) applySearchFromInput();
+    input.focus();
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Breadcrumbs / HUD / empty state
 // ---------------------------------------------------------------------------
 
@@ -203,6 +596,21 @@ function renderCrumbs() {
   const crumbsEl = $("crumbs");
   const upBtn = $("btn-up");
   crumbsEl.replaceChildren();
+
+  if (state.search.active && state.mode === "folder") {
+    const s = state.search;
+    const current = el("span", "crumb is-current crumb-search");
+    current.title = `Поиск по «${state.storage?.name || "хранилищу"}»`;
+    const ic = el("span", "crumb-ico");
+    ic.innerHTML = icon("search", 14);
+    const label = el("span", "crumb-label", `Поиск: «${s.pattern}»`);
+    const counter = el("span", "crumb-count", `${s.results.length}${isSearchTerminal(s.status) ? "" : "…"}`);
+    current.append(ic, label, counter);
+    crumbsEl.append(current);
+    upBtn.disabled = false;
+    upBtn.title = "Вернуться к папке (Backspace)";
+    return;
+  }
 
   if (state.mode !== "folder" || !state.listing) {
     const current = el("span", "crumb is-current");
@@ -280,6 +688,33 @@ function renderHud() {
 
   const stats = state.listing.stats;
   const q = state.query.trim();
+
+  if (state.search.active) {
+    const s = state.search;
+    const found = s.results.length;
+    let base;
+    if (s.status === "starting") base = `Запускаю поиск «${s.pattern}»…`;
+    else if (s.status === "running") base = `Ищу «${s.pattern}» · найдено: ${found}`;
+    else if (s.status === "error") base = `Поиск не удался · ${s.error || "ошибка"}`;
+    else if (s.status === "cancelled") base = `Поиск остановлен · найдено: ${found}`;
+    else base = found ? `Найдено: ${found} по запросу «${s.pattern}»` : `Ничего не найдено по запросу «${s.pattern}»`;
+    textEl.textContent = base;
+    if (state.overflowCount > 0) {
+      chip.hidden = false;
+      chip.textContent = `Показаны ${state.shownEntries.length} из ${found}`;
+      chip.title = "На сцене показаны не все найденные объекты. Уточните запрос, чтобы увидеть остальные.";
+    } else if (isSearchTerminal(s.status) && s.status !== "error" && s.scanned > 0) {
+      chip.hidden = false;
+      chip.textContent = `${s.matchKind === "mask" ? "Маска" : "Подстрока"} · ${formatCount(s.scanned, ["объект", "объекта", "объектов"])}`;
+      chip.title = "Проверено объектов во время поиска";
+      chip.style.background = "rgba(125,180,255,.12)";
+      chip.style.borderColor = "rgba(125,180,255,.26)";
+      chip.style.color = "#bfdcff";
+    }
+    hint.textContent = "Клик — выбрать · двойной клик — открыть · Backspace — вернуться к папке";
+    return;
+  }
+
   let base;
   if (stats.total === 0) base = "В папке нет видимых объектов";
   else if (q) base = `Найдено: ${state.filteredCount} из ${stats.total}`;
@@ -319,6 +754,50 @@ function updateEmptyState() {
     box.replaceChildren();
     return;
   }
+
+  if (state.search.active) {
+    const s = state.search;
+    if (!isSearchTerminal(s.status)) {
+      box.hidden = true;
+      box.replaceChildren();
+      return;
+    }
+    let title;
+    let text;
+    const actions = [];
+    if (s.status === "error") {
+      title = "Поиск не удался";
+      text = s.error || "Не удалось выполнить поиск. Попробуйте ещё раз.";
+      actions.push({ label: "Повторить", iconName: "refresh", cls: "btn-accent", onClick: () => startGlobalSearch(s.pattern) });
+      actions.push({ label: "К папке", iconName: "arrow-up", cls: "btn-ghost", onClick: () => exitSearch({ keepQuery: false }) });
+    } else if (s.status === "cancelled") {
+      title = "Поиск остановлен";
+      text = `Запрос «${s.pattern}» прерван до того, как нашлись совпадения. Можно запустить поиск снова или вернуться к папке.`;
+      actions.push({ label: "Искать снова", iconName: "refresh", cls: "btn-accent", onClick: () => startGlobalSearch(s.pattern) });
+      actions.push({ label: "К папке", iconName: "arrow-up", cls: "btn-ghost", onClick: () => exitSearch({ keepQuery: false }) });
+    } else {
+      title = "Ничего не найдено";
+      const hiddenHint = state.showHidden ? "" : " Скрытые файлы сейчас не учитываются — попробуйте включить их.";
+      text = `По запросу «${s.pattern}» на «${state.storage?.name || "хранилище"}» ничего не нашлось.${hiddenHint} Для масок используйте * и ?, например *.torrent; квадратные скобки считаются обычными символами.`;
+      if (!state.showHidden) actions.push({ label: "Искать среди скрытых", iconName: "eye", cls: "btn-accent", onClick: toggleHidden });
+      actions.push({ label: "К папке", iconName: "arrow-up", cls: state.showHidden ? "btn-accent" : "btn-ghost", onClick: () => exitSearch({ keepQuery: false }) });
+    }
+    box.replaceChildren();
+    const ic = el("div", "empty-icon");
+    ic.innerHTML = icon(s.status === "error" ? "alert" : "search", 24);
+    const titleEl = el("h3", "empty-title", title);
+    const textEl = el("p", "empty-text", text);
+    const act = el("div", "empty-actions");
+    for (const a of actions) {
+      const b = textButton(`btn ${a.cls}`, a.label, a.iconName);
+      b.addEventListener("click", a.onClick);
+      act.append(b);
+    }
+    box.append(ic, titleEl, textEl, act);
+    box.hidden = false;
+    return;
+  }
+
   const q = state.query.trim();
   let iconName = "sparkles";
   let title = "Здесь пока пусто";
@@ -422,7 +901,7 @@ function pickForScene(sorted, max = MAX_STARS) {
 }
 
 function applyFilter({ animate = false, selectPath = undefined, openPanel = true } = {}) {
-  if (!state.listing || !state.storage) return;
+  if (!state.listing || !state.storage || state.search.active) return;
   let list = state.listing.entries.slice();
   const q = state.query.trim().toLowerCase();
   if (q) list = list.filter((e) => e.name.toLowerCase().includes(q));
@@ -455,7 +934,9 @@ function applyFilter({ animate = false, selectPath = undefined, openPanel = true
 }
 
 function updateTitle() {
-  if (state.mode === "folder" && state.listing) {
+  if (state.mode === "folder" && state.search.active) {
+    document.title = `Поиск: ${state.search.pattern} — Space Explorer`;
+  } else if (state.mode === "folder" && state.listing) {
     const crumbs = state.listing.crumbs || [];
     const last = crumbs[crumbs.length - 1]?.name || state.storage?.short || "Папка";
     document.title = `${last} — Space Explorer`;
@@ -466,6 +947,15 @@ function updateTitle() {
 
 async function navigateTo(storageId, path, { warp = true, selectPath = null, animate = true } = {}) {
   const token = ++state.navToken;
+  const fromSearch = state.search.active;
+  if (fromSearch) {
+    abandonSearch();
+    state.query = "";
+    $("search-input").value = "";
+    updateSearchUi();
+    updateModeUi();
+    updateScopeUi();
+  }
   // Leaving a folder: close the details panel right away so the stage never
   // docks while a double-click navigation is still in flight.
   if (state.mode === "folder") closeDetails({ refit: false, silent: true });
@@ -474,7 +964,15 @@ async function navigateTo(storageId, path, { warp = true, selectPath = null, ani
   try {
     data = await api.listDir(storageId, path, { hidden: state.showHidden });
   } catch (err) {
-    if (token === state.navToken) toast(err.message || "Не удалось открыть папку.", "error");
+    if (token === state.navToken) {
+      // The navigation failed after leaving search results: restore the
+      // folder view so the scene and the interface do not get out of sync.
+      if (fromSearch && state.mode === "folder" && state.listing) {
+        renderCrumbs();
+        applyFilter({ animate: false, selectPath: null, openPanel: false });
+      }
+      toast(err.message || "Не удалось открыть папку.", "error");
+    }
     return false;
   }
   if (token !== state.navToken) return false;
@@ -494,6 +992,7 @@ async function navigateTo(storageId, path, { warp = true, selectPath = null, ani
   state.selectedPath = null;
   closeDetails({ refit: false, silent: true });
   updateModeUi();
+  updateScopeUi();
   renderCrumbs();
   updateTitle();
 
@@ -510,6 +1009,10 @@ async function enterSystem(storageId) {
 }
 
 async function goUp() {
+  if (state.search.active) {
+    exitSearch({ keepQuery: false });
+    return;
+  }
   if (state.mode !== "folder" || !state.listing || !state.storage) return;
   const parent = state.listing.parent;
   if (parent !== null && parent !== undefined) {
@@ -520,6 +1023,7 @@ async function goUp() {
 }
 
 async function showGalaxy({ warp = false, animate = true, refetch = false } = {}) {
+  if (state.search.active) abandonSearch();
   state.mode = "galaxy";
   state.navToken += 1;
   state.storage = null;
@@ -545,6 +1049,7 @@ async function showGalaxy({ warp = false, animate = true, refetch = false } = {}
     }
   }
   if (state.mode !== "galaxy") return;
+  updateScopeUi();
   scene.setGalaxy(state.storages, { animate });
   renderCrumbs();
   renderHud();
@@ -553,6 +1058,7 @@ async function showGalaxy({ warp = false, animate = true, refetch = false } = {}
 }
 
 async function refreshCurrent({ selectPath = undefined, animate = false } = {}) {
+  if (state.search.active) return false;
   if (state.mode === "galaxy") {
     try {
       await loadStorages({ setScene: true, animate: false });
@@ -590,7 +1096,7 @@ function resetSearch({ apply = true } = {}) {
   state.query = "";
   $("search-input").value = "";
   updateSearchUi();
-  if (apply && state.mode === "folder") {
+  if (apply && state.mode === "folder" && !state.search.active) {
     const panelOpen = document.body.classList.contains("panel-open");
     applyFilter({ animate: false, selectPath: state.selectedPath, openPanel: panelOpen && Boolean(state.selectedPath) });
   }
@@ -602,14 +1108,23 @@ function resetSearchAndFilter() {
 }
 
 function applySearchFromInput() {
-  if (state.mode !== "folder") return;
+  if (state.mode !== "folder" || state.search.active) return;
   state.query = $("search-input").value;
   const panelOpen = document.body.classList.contains("panel-open");
   applyFilter({ animate: false, selectPath: state.selectedPath, openPanel: panelOpen && Boolean(state.selectedPath) });
 }
 
 async function toggleHidden() {
-  if (state.mode !== "folder" || !state.storage || !state.listing || state.busyHidden) return;
+  if (state.mode !== "folder" || !state.storage) return;
+  if (state.search.active) {
+    state.showHidden = !state.showHidden;
+    updateHiddenButton();
+    const pat = state.search.pattern || $("search-input").value.trim();
+    if (pat) await startGlobalSearch(pat);
+    else exitSearch({ keepQuery: false });
+    return;
+  }
+  if (!state.listing || state.busyHidden) return;
   state.busyHidden = true;
   const next = !state.showHidden;
   const prevSelected = state.selectedPath;
@@ -794,6 +1309,9 @@ function renderDetails(entry) {
       download: entry.name,
     });
   }
+  if (state.search.active && entry.parent !== null && entry.parent !== undefined) {
+    addAction("Перейти к папке", "arrow-up", "btn-ghost", () => goToParentEntry(entry));
+  }
   if (storage && !storage.remote) {
     addAction("В проводнике", "folder", "btn-ghost", () => revealEntry(entry));
   }
@@ -934,6 +1452,12 @@ async function loadPreview(entry, previewEl, noteEl) {
 // Actions on entries
 // ---------------------------------------------------------------------------
 
+async function goToParentEntry(entry) {
+  if (!entry || !state.storage) return;
+  if (entry.parent === null || entry.parent === undefined) return;
+  await navigateTo(state.storage.id, entry.parent, { warp: true, animate: true, selectPath: entry.path });
+}
+
 async function openEntry(entry) {
   if (!entry || !state.storage || state.mode !== "folder") return;
   const storage = state.storage;
@@ -993,6 +1517,10 @@ async function copyPath(text) {
 }
 
 function pickUploadFiles() {
+  if (state.search.active) {
+    toast("Сначала вернитесь в папку (Backspace), чтобы загрузить файлы.", "info");
+    return;
+  }
   if (state.mode !== "folder") {
     toast("Сначала откройте папку, в которую хотите загрузить файлы.", "info");
     return;
@@ -1003,6 +1531,10 @@ function pickUploadFiles() {
 }
 
 async function uploadFiles(files) {
+  if (state.search.active) {
+    toast("Сначала вернитесь в папку (Backspace), чтобы загрузить файлы.", "info");
+    return;
+  }
   if (state.mode !== "folder" || !state.storage || !state.listing) {
     toast("Сначала откройте папку, в которую хотите загрузить файлы.", "info");
     return;
@@ -1022,7 +1554,7 @@ async function uploadFiles(files) {
     const uploaded = res.uploaded || [];
     if (uploaded.length === 1) toast(`Файл «${truncateMiddle(uploaded[0].name, 40)}» загружен`, "success");
     else toast(`Загружено файлов: ${uploaded.length}`, "success");
-    const samePlace = state.mode === "folder" && state.storage && state.storage.id === storageId && state.listing && state.listing.path === parent;
+    const samePlace = !state.search.active && state.mode === "folder" && state.storage && state.storage.id === storageId && state.listing && state.listing.path === parent;
     if (samePlace) {
       resetSearch({ apply: false });
       await refreshCurrent({ selectPath: uploaded[0]?.path ?? null, animate: true });
@@ -1059,12 +1591,12 @@ function bindDragAndDrop() {
     if (!dragHasFiles(e)) return;
     e.preventDefault();
     dragDepth += 1;
-    if (state.mode === "folder") showDropOverlay();
+    if (state.mode === "folder" && !state.search.active) showDropOverlay();
   });
   window.addEventListener("dragover", (e) => {
     if (!dragHasFiles(e)) return;
     e.preventDefault();
-    e.dataTransfer.dropEffect = state.mode === "folder" ? "copy" : "none";
+    e.dataTransfer.dropEffect = state.mode === "folder" && !state.search.active ? "copy" : "none";
   });
   window.addEventListener("dragleave", (e) => {
     if (!dragHasFiles(e)) return;
@@ -1077,6 +1609,10 @@ function bindDragAndDrop() {
     dragDepth = 0;
     hideDropOverlay();
     const files = Array.from(e.dataTransfer.files || []);
+    if (state.search.active) {
+      if (files.length) toast("Сначала вернитесь в папку (Backspace), чтобы загрузить файлы.", "info");
+      return;
+    }
     if (state.mode !== "folder") {
       if (files.length) toast("Сначала откройте нужную папку, затем перетащите файлы в окно.", "info");
       return;
@@ -1361,7 +1897,7 @@ function openConfirmModal({ title, iconName = "trash", iconClass = "is-danger", 
 // ---------------------------------------------------------------------------
 
 function openNewFolderModal() {
-  if (state.mode !== "folder" || !state.storage || !state.listing) return;
+  if (state.mode !== "folder" || state.search.active || !state.storage || !state.listing) return;
   const storage = state.storage;
   const parent = state.listing.path;
   openInputModal({
@@ -1402,10 +1938,21 @@ function openRenameModal(entry) {
       return "";
     },
     onSubmit: async (name) => {
+      const wasSearch = state.search.active;
+      const parent = entry.parent;
       const res = await api.rename(storage.id, entry.path, name);
-      resetSearch({ apply: false });
       closeActiveModal(true);
       toast("Переименовано", "success");
+      if (wasSearch) {
+        // Leave the results and show the renamed object in its folder.
+        if (parent !== null && parent !== undefined) {
+          await navigateTo(storage.id, parent, { warp: true, animate: true, selectPath: res.path });
+        } else {
+          navigateTo(storage.id, null, { warp: true, animate: true });
+        }
+        return;
+      }
+      resetSearch({ apply: false });
       await refreshCurrent({ selectPath: res.path, animate: false });
     },
   });
@@ -1439,9 +1986,14 @@ function openDeleteModal(entry) {
     noteWarn: !recycle,
     confirmText: "Удалить",
     onConfirm: async () => {
+      const wasSearch = state.search.active;
       const res = await api.remove(storage.id, entry.path);
       closeActiveModal(true);
       toast(res.how === "recycle" ? "Перемещено в корзину" : "Удалено", "success");
+      if (wasSearch) {
+        removeSearchResult(entry.path);
+        return;
+      }
       await refreshCurrent({ selectPath: null, animate: false });
     },
   });
@@ -1770,7 +2322,7 @@ function openHelpModal() {
     { dot: "#ffd166", title: "Папки — золотые звёзды", text: "Яркие звёзды с тонкими орбитами и спутниками. Двойной клик — войти внутрь, как в гиперпрыжок." },
     { dot: "#ff6fd8", title: "Файлы — цветные звёзды", text: "Цвет подсказывает тип, а размер — вес файла: чем тяжелее файл, тем ярче звезда. Один клик открывает сведения и предпросмотр." },
     { dot: "#a78bfa", title: "Хранилища — системы", text: "Диски, домашняя папка, сетевые диски, WebDAV и SFTP. В галактике каждая система — солнце с планетами и карточкой занятости." },
-    { dot: "#4ff0b7", title: "Загрузка и порядок", text: "Перетащите файлы из проводника прямо в окно. Поиск, сортировка и показ скрытых файлов — на верхней панели." },
+    { dot: "#4ff0b7", title: "Поиск и загрузка", text: "Поле поиска ищет по текущей папке. Кнопка «Везде» запускает рекурсивный поиск по всему диску (Enter — старт, * и ? — маска, квадратные скобки — обычные символы). Файлы можно перетаскивать прямо в окно." },
   ];
   for (const c of cards) {
     const card = el("div", "help-card");
@@ -1804,6 +2356,8 @@ function openHelpModal() {
     ["Наверх", "Backspace"],
     ["Обновить", "F5"],
     ["Поиск по папке", "/"],
+    ["Поиск по всему диску", "Везде + Enter"],
+    ["Остановить поиск / выйти", "Backspace"],
     ["Закрыть панель", "Esc"],
     ["Открыть выбранное", "Enter"],
     ["Сбросить ракурс", "R"],
@@ -1886,6 +2440,11 @@ function setupPresence() {
 
 function triggerRefresh() {
   setRefreshSpinning(true);
+  if (state.search.active) {
+    const pat = state.search.pattern || $("search-input").value.trim();
+    if (pat) startGlobalSearch(pat);
+    return;
+  }
   refreshCurrent({ animate: false });
 }
 
@@ -1915,21 +2474,43 @@ function bindEvents() {
   searchInput.addEventListener("input", () => {
     updateSearchUi();
     clearTimeout(searchTimer);
+    // Whole-storage scans are explicit: they start on Enter or on the "Везде" button.
+    if (state.search.scope) return;
     searchTimer = setTimeout(applySearchFromInput, 110);
   });
   searchInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      handleSearchSubmit();
+      return;
+    }
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
-      if (searchInput.value) resetSearchAndFilter();
-      else searchInput.blur();
+      if (state.search.active) {
+        exitSearch({ keepQuery: false });
+        searchInput.blur();
+      } else if (searchInput.value) {
+        resetSearchAndFilter();
+      } else {
+        searchInput.blur();
+      }
     }
   });
-  $("search-clear").addEventListener("click", resetSearchAndFilter);
+  $("search-clear").addEventListener("click", handleSearchClear);
+  $("btn-search-scope").addEventListener("click", toggleSearchScope);
+  $("ss-action").addEventListener("click", handleSearchAction);
 
   $("sort-select").addEventListener("change", (e) => {
     state.sort = e.target.value;
     if (state.mode !== "folder") return;
+    if (state.search.active) {
+      if (isSearchTerminal(state.search.status)) {
+        closeDetails({ refit: false, silent: true });
+        renderSearchResults({ animate: false });
+      }
+      return;
+    }
     const panelOpen = document.body.classList.contains("panel-open");
     applyFilter({ animate: false, selectPath: state.selectedPath, openPanel: panelOpen && Boolean(state.selectedPath) });
   });
@@ -1980,6 +2561,9 @@ function handleGlobalKeydown(e) {
       if (document.body.classList.contains("panel-open")) {
         e.preventDefault();
         closeDetails();
+      } else if (state.search.active) {
+        e.preventDefault();
+        exitSearch({ keepQuery: false });
       } else if (state.mode === "folder" && state.query) {
         e.preventDefault();
         resetSearchAndFilter();

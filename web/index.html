@@ -31,6 +31,16 @@
 
       <section class="empty-state" id="empty-state" hidden></section>
 
+      <div class="search-status" id="search-status" hidden>
+        <span class="spinner" id="ss-spinner"></span>
+        <span class="ss-done-ico" id="ss-ico" hidden></span>
+        <div class="ss-copy">
+          <div class="ss-title" id="ss-title"></div>
+          <div class="ss-detail" id="ss-detail"></div>
+        </div>
+        <button type="button" class="ss-action" id="ss-action">Остановить</button>
+      </div>
+
       <div class="hud hud-left">
         <div class="controls-hint" id="controls-hint">ЛКМ — вращать&nbsp;&nbsp;·&nbsp;&nbsp;колесо — масштаб&nbsp;&nbsp;·&nbsp;&nbsp;ПКМ — сдвиг</div>
         <div class="hud-pill" id="hud-pill">
@@ -97,10 +107,15 @@
       <div class="actions">
         <label class="search-box folder-only" id="search-box" for="search-input">
           <span class="search-ico" id="search-ico" aria-hidden="true"></span>
-          <input id="search-input" type="text" placeholder="Найти звезду…" autocomplete="off" spellcheck="false" aria-label="Поиск в текущей папке">
+          <input id="search-input" type="text" placeholder="Найти звезду…" autocomplete="off" spellcheck="false" maxlength="200" aria-label="Поиск по имени файла или папки">
           <button type="button" class="search-clear" id="search-clear" title="Очистить поиск" aria-label="Очистить поиск" hidden></button>
           <kbd class="search-kbd" title="Клавиша /">/</kbd>
         </label>
+
+        <button type="button" class="scope-btn folder-only" id="btn-search-scope" title="Искать по всему хранилищу" aria-label="Искать по всему хранилищу" aria-pressed="false">
+          <span class="scope-ico" id="scope-ico" aria-hidden="true"></span>
+          <span class="scope-label">Везде</span>
+        </button>
 
         <div class="select-wrap folder-only" title="Сортировка">
           <select id="sort-select" aria-label="Сортировка">

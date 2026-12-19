@@ -80,6 +80,16 @@ export const api = {
     const q = new URLSearchParams({ storage, path });
     return request(`/api/preview?${q.toString()}`, { signal });
   },
+  startSearch: (storage, pattern, { hidden = false, path = null } = {}) => {
+    const body = { storage, pattern, hidden };
+    if (path) body.path = path;
+    return request("/api/search/start", { method: "POST", body });
+  },
+  searchStatus: (id, offset = 0) => {
+    const q = new URLSearchParams({ id, offset: String(offset) });
+    return request(`/api/search/status?${q.toString()}`);
+  },
+  cancelSearch: (id) => request("/api/search/cancel", { method: "POST", body: { id } }),
   rawUrl,
   ping: () => request("/api/ping", { method: "POST" }),
 };

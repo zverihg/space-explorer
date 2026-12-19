@@ -72,7 +72,7 @@ _EXT_CATEGORIES: dict[str, set[str]] = {
     "archive": {
         "zip", "rar", "7z", "tar", "gz", "gzip", "bz2", "xz", "zst", "tgz", "tbz2",
         "cab", "arj", "lz", "lzma", "jar", "war", "apk", "ipa", "nupkg", "pak",
-        "xapk", "bundle",
+        "xapk", "bundle", "torrent",
     },
     "executable": {
         "exe", "msi", "com", "dll", "sys", "drv", "scr", "pif", "cpl", "ocx",

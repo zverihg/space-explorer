@@ -64,6 +64,9 @@ def setup_fixture():
         (FIXTURE / d).mkdir()
     (FIXTURE / "Документы" / "договор.txt").write_text("Договор аренды\n" * 20, encoding="utf-8")
     (FIXTURE / "Документы" / "смета.csv").write_text("статья,сумма\nсерверы,120000\nлицензии,54000\n", encoding="utf-8")
+    # Files for the recursive whole-drive search test (brackets must be literal)
+    (FIXTURE / "Документы" / "[NNMClub.to] E2E Заметка.txt").write_text("найдено в глубине", encoding="utf-8")
+    (FIXTURE / "[NNMClub.to] E2E Обзор.torrent").write_bytes(b"d8:announce4:teste")
     (FIXTURE / "Изображения" / "туманность.png").write_bytes(b"")
     make_image(FIXTURE / "Изображения" / "туманность.png", ("#0a1238", "#3a1a5e", "#ffd166"), (720, 480))
     (FIXTURE / "Проекты" / "engine.py").write_text("def launch():\n    return 'ready'\n" * 12, encoding="utf-8")
@@ -416,6 +419,53 @@ def main():
             page.wait_for_timeout(2000)
             assert_js(page, f"window.__SPACE_DEBUG__.state.listing.path.endsWith('{FIXTURE_NAME}')")
             print("14. Double-click navigation & Backspace work")
+
+            # --- recursive search "Везде" with literal brackets --------------------------------
+            page.locator("#btn-search-scope").click()
+            assert page.locator("#btn-search-scope").get_attribute("aria-pressed") == "true"
+            page.locator("#search-input").fill("[NNMClub.to] E2E")
+            page.locator("#search-input").press("Enter")
+            page.wait_for_function(
+                "() => { const s = window.__SPACE_DEBUG__.state.search; return s.active && s.status === 'done'; }",
+                timeout=20000,
+            )
+            page.wait_for_timeout(2600)  # constellation intro + camera fly-in
+            search_info = page.evaluate(
+                "() => { const s = window.__SPACE_DEBUG__.state.search; return {status: s.status, matchKind: s.matchKind, names: s.results.map(e => e.name).sort(), parents: s.results.map(e => e.parent), scanned: s.scanned, shown: window.__SPACE_DEBUG__.state.shownEntries.length}; }"
+            )
+            expected_names = sorted(["[NNMClub.to] E2E Заметка.txt", "[NNMClub.to] E2E Обзор.torrent"])
+            assert search_info["status"] == "done" and search_info["matchKind"] == "substring", search_info
+            assert search_info["names"] == expected_names, search_info
+            assert search_info["scanned"] >= 20 and search_info["shown"] == 2, search_info
+            assert any(p.endswith("Документы") for p in search_info["parents"]), search_info["parents"]
+            assert_js(page, "window.__SPACE_DEBUG__.state.mode === 'folder' && window.__SPACE_DEBUG__.state.search.active")
+            crumb_text = page.locator("#crumbs").inner_text()
+            assert "Поиск" in crumb_text and "[NNMClub.to] E2E" in crumb_text, crumb_text
+            page.screenshot(path=str(SHOTS / "13_global_search.png"))
+            print("14b. Whole-storage search with [brackets] works:", search_info["names"])
+
+            # open the nested result and jump to its containing folder
+            x, y = star_center(page, "[NNMClub.to] E2E Заметка.txt")
+            page.mouse.click(x, y)
+            page.wait_for_timeout(1500)
+            assert page.locator(".d-name").inner_text() == "[NNMClub.to] E2E Заметка.txt"
+            assert "найдено в глубине" in page.locator("#d-preview pre").inner_text()
+            page.locator("#details-panel button", has_text="Перейти к папке").click()
+            page.wait_for_timeout(2200)
+            assert_js(page, "!window.__SPACE_DEBUG__.state.search.active")
+            assert_js(page, "window.__SPACE_DEBUG__.state.listing.path.endsWith('Документы')")
+            assert_js(page, "window.__SPACE_DEBUG__.state.selectedPath?.endsWith('[NNMClub.to] E2E Заметка.txt')")
+            page.wait_for_timeout(600)
+            page.screenshot(path=str(SHOTS / "14_search_result_in_folder.png"))
+            # back to the fixture root, turn the scope off
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(450)
+            page.keyboard.press("Backspace")
+            page.wait_for_timeout(2000)
+            assert_js(page, f"window.__SPACE_DEBUG__.state.listing.path.endsWith('{FIXTURE_NAME}')")
+            page.locator("#btn-search-scope").click()
+            assert page.locator("#btn-search-scope").get_attribute("aria-pressed") == "false"
+            print("14c. 'Перейти к папке' exits search and selects the result in its folder")
 
             # --- galaxy + add-storage modal error path ------------------------------------------
             page.locator("#brand").click()

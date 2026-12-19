@@ -15,6 +15,7 @@ from urllib.parse import quote
 from flask import Flask, Response, jsonify, request, send_file, stream_with_context
 from werkzeug.exceptions import HTTPException
 
+from .search import SearchManager
 from .storages import (
     IMAGE_PREVIEW_EXTENSIONS,
     AUDIO_PREVIEW_EXTENSIONS,
@@ -79,6 +80,8 @@ def create_app(
     }
     registry = StorageRegistry(config_path)
     app.config["REGISTRY"] = registry
+    search_manager = SearchManager(registry)
+    app.config["SEARCH"] = search_manager
 
     # ------------------------------------------------------------------
     # Auth: every API call needs the per-process token
@@ -139,7 +142,7 @@ def create_app(
     # ------------------------------------------------------------------
     @app.route("/api/health")
     def health():
-        return jsonify(ok=True, app="Space Explorer", version="1.0.0")
+        return jsonify(ok=True, app="Space Explorer", version="1.1.0")
 
     @app.route("/api/ping", methods=["POST", "GET"])
     def ping():
@@ -227,6 +230,36 @@ def create_app(
             raise StorageError("Показ в проводнике доступен только для локальных дисков.", 400)
         reveal_in_explorer(storage.local_path(str(body.get("path") or "")))
         return jsonify(ok=True)
+
+    # ------------------------------------------------------------------
+    # Recursive search (background task + polling)
+    # ------------------------------------------------------------------
+    @app.route("/api/search/start", methods=["POST"])
+    def search_start():
+        body = request.get_json(silent=True) or {}
+        payload = search_manager.start(
+            storage_id=str(body.get("storage") or ""),
+            pattern=str(body.get("pattern") or ""),
+            hidden=bool(body.get("hidden", False)),
+            path=body.get("path") or None,
+        )
+        return jsonify(ok=True, **payload), 202
+
+    @app.route("/api/search/status", methods=["GET"])
+    def search_status():
+        task_id = request.args.get("id", "")
+        try:
+            offset = int(request.args.get("offset", "0"))
+        except (TypeError, ValueError):
+            offset = 0
+        payload = search_manager.status(task_id, offset)
+        return jsonify(ok=True, **payload)
+
+    @app.route("/api/search/cancel", methods=["POST"])
+    def search_cancel():
+        body = request.get_json(silent=True) or {}
+        payload = search_manager.cancel(str(body.get("id") or ""))
+        return jsonify(ok=True, **payload)
 
     @app.route("/api/upload", methods=["POST"])
     def upload():

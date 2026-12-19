@@ -30,6 +30,7 @@ def main():
     cfg_dir = Path(tempfile.mkdtemp(prefix="se_dav_ui_cfg_"))
     (dav_root / "Космические дали").mkdir()
     (dav_root / "Космические дали" / "привет.txt").write_text("Привет из облака!\nЭто WebDAV-звезда.", encoding="utf-8")
+    (dav_root / "Космические дали" / "[NNMClub.to] привет.txt").write_text("Найдено в глубине облака", encoding="utf-8")
     (dav_root / "README.md").write_text("# Облачное хранилище\n\n- пункт 1\n- пункт 2\n", encoding="utf-8")
     (dav_root / "схема.txt").write_text("Звезда -> Планета -> Спутник\n" * 15, encoding="utf-8")
 
@@ -133,6 +134,37 @@ def main():
             page.wait_for_selector(".modal", state="detached", timeout=8000)
             page.wait_for_timeout(1500)
             assert not (dav_root / "upload.txt").exists()
+
+            # --- recursive search across the remote storage ("Везде") -----------------
+            page.locator("#btn-search-scope").click()
+            page.locator("#search-input").fill("[NNMClub.to]")
+            page.locator("#search-input").press("Enter")
+            page.wait_for_function(
+                "() => { const s = window.__SPACE_DEBUG__.state.search; return s.active && s.status === 'done'; }",
+                timeout=15000,
+            )
+            page.wait_for_timeout(2600)
+            info = page.evaluate(
+                "() => { const s = window.__SPACE_DEBUG__.state.search; return {matchKind: s.matchKind, names: s.results.map(e => e.name), parents: s.results.map(e => e.parent), scanned: s.scanned}; }"
+            )
+            assert info["names"] == ["[NNMClub.to] привет.txt"], info
+            assert info["parents"] == ["/Космические дали"], info
+            assert info["matchKind"] == "substring" and info["scanned"] >= 5, info
+            assert "Поиск" in page.locator("#crumbs").inner_text()
+            page.screenshot(path=str(SHOTS / "26_remote_search.png"))
+            print("4b. Remote recursive search works:", info)
+            rx, ry = star_center("[NNMClub.to] привет.txt")
+            page.mouse.click(rx, ry)
+            page.wait_for_timeout(1500)
+            assert page.locator(".d-name").inner_text() == "[NNMClub.to] привет.txt"
+            page.locator("#details-panel button", has_text="Перейти к папке").click()
+            page.wait_for_timeout(2300)
+            assert not page.evaluate("() => window.__SPACE_DEBUG__.state.search.active")
+            assert page.evaluate("() => window.__SPACE_DEBUG__.state.listing.path") == "/Космические дали"
+            assert page.evaluate("() => window.__SPACE_DEBUG__.state.selectedPath") == "/Космические дали/[NNMClub.to] привет.txt"
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(500)
+            print("4c. Remote search result opened in its folder")
 
             # galaxy -> remote delete storage via card remove button
             page.locator("#btn-up").click()
