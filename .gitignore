@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.log
+
+# Local build artifacts and shortcuts (the exe is published via GitHub Releases)
+build/
+dist/
+*.lnk
+
+# Temporary test fixtures
+tests/_e2e_fixture/
+tests/_tmp_*/

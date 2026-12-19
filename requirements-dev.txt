@@ -1,0 +1,4 @@
+-r requirements.txt
+Pillow>=10
+playwright>=1.45
+pyinstaller>=6.0

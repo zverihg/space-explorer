@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="space-token" content="__SPACE_TOKEN__">
+  <meta name="theme-color" content="#040612">
+  <meta name="color-scheme" content="dark">
+  <title>Space Explorer — 3D-проводник</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
+  <link rel="icon" type="image/png" sizes="256x256" href="/assets/icon.png">
+  <link rel="stylesheet" href="/assets/fonts.css">
+  <link rel="stylesheet" href="/css/app.css">
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/vendor/three/three.module.js",
+        "three/addons/": "/vendor/three/addons/"
+      }
+    }
+  </script>
+</head>
+<body class="mode-galaxy is-booting">
+  <div id="app">
+    <main class="stage" id="stage">
+      <canvas id="scene" aria-label="Трёхмерная карта файлов и хранилищ"></canvas>
+      <div class="vignette" aria-hidden="true"></div>
+      <div class="labels-layer" id="labels" aria-hidden="true"></div>
+      <div class="system-cards" id="system-cards"></div>
+      <div class="warp-flash" id="warp-flash" aria-hidden="true"></div>
+
+      <section class="empty-state" id="empty-state" hidden></section>
+
+      <div class="hud hud-left">
+        <div class="controls-hint" id="controls-hint">ЛКМ — вращать&nbsp;&nbsp;·&nbsp;&nbsp;колесо — масштаб&nbsp;&nbsp;·&nbsp;&nbsp;ПКМ — сдвиг</div>
+        <div class="hud-pill" id="hud-pill">
+          <span class="hud-dot" id="hud-dot"></span>
+          <span class="hud-text" id="hud-text">Загрузка галактики…</span>
+          <span class="hud-chip" id="hud-chip" hidden></span>
+        </div>
+      </div>
+
+      <div class="camera-dock" role="group" aria-label="Управление камерой">
+        <button type="button" class="dock-btn" id="btn-zoom-in" title="Приблизить" aria-label="Приблизить"></button>
+        <button type="button" class="dock-btn" id="btn-zoom-out" title="Отдалить" aria-label="Отдалить"></button>
+        <span class="dock-sep" aria-hidden="true"></span>
+        <button type="button" class="dock-btn" id="btn-reset-view" title="Сбросить ракурс (R)" aria-label="Сбросить ракурс"></button>
+      </div>
+
+      <div class="upload-pill" id="upload-pill" hidden>
+        <span class="spinner"></span>
+        <span id="upload-pill-text">Загрузка…</span>
+      </div>
+
+      <div class="drop-overlay" id="drop-overlay" aria-hidden="true">
+        <div class="drop-card">
+          <div class="drop-icon" id="drop-icon"></div>
+          <div class="drop-title">Отпустите, чтобы зажечь новые звёзды</div>
+          <div class="drop-sub" id="drop-sub">Файлы будут загружены в текущую папку</div>
+        </div>
+      </div>
+    </main>
+
+    <header class="topbar" id="topbar">
+      <div class="brand" id="brand" role="button" tabindex="0" title="Вернуться в галактику">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 40 40" width="34" height="34">
+            <defs>
+              <linearGradient id="brandGrad" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#ffe2a0"/>
+                <stop offset="0.5" stop-color="#ffd166"/>
+                <stop offset="1" stop-color="#ff8a5c"/>
+              </linearGradient>
+              <linearGradient id="brandOrbit" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#79d8ff"/>
+                <stop offset="1" stop-color="#a78bfa"/>
+              </linearGradient>
+            </defs>
+            <ellipse cx="20" cy="20" rx="17" ry="7.2" transform="rotate(-28 20 20)" fill="none" stroke="url(#brandOrbit)" stroke-width="1.7"/>
+            <ellipse cx="20" cy="20" rx="11" ry="4.4" transform="rotate(32 20 20)" fill="none" stroke="url(#brandOrbit)" stroke-width="1" opacity=".55"/>
+            <circle cx="20" cy="20" r="4" fill="url(#brandGrad)"/>
+            <circle cx="33.2" cy="10.8" r="2.1" fill="#ff6fd8"/>
+            <circle cx="6.2" cy="24.4" r="1.3" fill="#7fe9ff"/>
+          </svg>
+        </span>
+        <span class="brand-text">
+          <span class="brand-name">SPACE<em>EXPLORER</em></span>
+          <span class="brand-sub">3D-навигатор по файлам</span>
+        </span>
+      </div>
+
+      <nav class="nav" aria-label="Текущее расположение">
+        <button type="button" class="icon-btn nav-up" id="btn-up" title="Наверх (Backspace)" aria-label="Наверх"></button>
+        <div class="crumbs" id="crumbs"></div>
+      </nav>
+
+      <div class="actions">
+        <label class="search-box folder-only" id="search-box" for="search-input">
+          <span class="search-ico" id="search-ico" aria-hidden="true"></span>
+          <input id="search-input" type="text" placeholder="Найти звезду…" autocomplete="off" spellcheck="false" aria-label="Поиск в текущей папке">
+          <button type="button" class="search-clear" id="search-clear" title="Очистить поиск" aria-label="Очистить поиск" hidden></button>
+          <kbd class="search-kbd" title="Клавиша /">/</kbd>
+        </label>
+
+        <div class="select-wrap folder-only" title="Сортировка">
+          <select id="sort-select" aria-label="Сортировка">
+            <option value="name">По имени</option>
+            <option value="size">По размеру</option>
+            <option value="modified">По дате</option>
+            <option value="type">По типу</option>
+          </select>
+          <span class="select-chevron" id="sort-chevron" aria-hidden="true"></span>
+        </div>
+
+        <button type="button" class="icon-btn folder-only" id="btn-hidden" title="Показать скрытые файлы" aria-label="Показать скрытые файлы" aria-pressed="false"></button>
+        <button type="button" class="icon-btn folder-only" id="btn-new-folder" title="Создать папку" aria-label="Создать папку"></button>
+        <button type="button" class="icon-btn folder-only" id="btn-upload" title="Загрузить файлы в папку" aria-label="Загрузить файлы"></button>
+        <button type="button" class="icon-btn" id="btn-refresh" title="Обновить (F5)" aria-label="Обновить"></button>
+        <button type="button" class="btn-primary" id="btn-add-storage" title="Подключить WebDAV или SFTP">
+          <span class="btn-plus" id="add-storage-ico" aria-hidden="true"></span>
+          <span class="btn-label">Хранилище</span>
+        </button>
+        <button type="button" class="icon-btn" id="btn-help" title="Помощь и управление" aria-label="Помощь и управление"></button>
+      </div>
+    </header>
+
+    <aside class="details-panel" id="details-panel" aria-hidden="true" aria-label="Сведения об объекте"></aside>
+
+    <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
+    <div id="modal-root"></div>
+
+    <div class="boot" id="boot">
+      <div class="boot-inner">
+        <div class="boot-logo" aria-hidden="true">
+          <svg viewBox="0 0 120 120" width="112" height="112">
+            <defs>
+              <radialGradient id="bootGlow" cx="50%" cy="50%" r="50%">
+                <stop offset="0" stop-color="#ffd166" stop-opacity=".55"/>
+                <stop offset="0.55" stop-color="#ffb454" stop-opacity=".1"/>
+                <stop offset="1" stop-color="#ffb454" stop-opacity="0"/>
+              </radialGradient>
+              <linearGradient id="bootStar" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#fff4d6"/>
+                <stop offset="1" stop-color="#ffc95c"/>
+              </linearGradient>
+            </defs>
+            <circle cx="60" cy="60" r="58" fill="url(#bootGlow)"/>
+            <ellipse cx="60" cy="60" rx="50" ry="20" transform="rotate(-28 60 60)" fill="none" stroke="#79d8ff" stroke-width="1.6" opacity=".8"/>
+            <ellipse cx="60" cy="60" rx="36" ry="13" transform="rotate(-28 60 60)" fill="none" stroke="#a78bfa" stroke-width="1.1" opacity=".55"/>
+            <path d="M60 36l5.6 15.4L81 57l-15.4 5.6L60 78l-5.6-15.4L39 57l15.4-5.6z" fill="url(#bootStar)"/>
+            <circle cx="100" cy="34" r="3.4" fill="#ff6fd8"/>
+            <circle cx="21" cy="72" r="2.2" fill="#7fe9ff"/>
+          </svg>
+        </div>
+        <div class="boot-name">SPACE EXPLORER</div>
+        <div class="boot-status"><span class="spinner"></span><span id="boot-text">Калибровка звёздных карт…</span></div>
+      </div>
+    </div>
+
+    <input type="file" id="file-input" multiple hidden>
+  </div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
